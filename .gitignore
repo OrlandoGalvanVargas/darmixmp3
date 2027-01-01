@@ -1,0 +1,9 @@
+*.jks
+*.keystore
+*.p12
+keystore.properties
+signing.properties
+.env
+.DS_Store
+Thumbs.db
+desktop.ini
