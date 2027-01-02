@@ -64,7 +64,7 @@ class ShareActivity : ComponentActivity() {
 
     private fun download(quality: Quality) {
         val id = videoId ?: return finish()
-        closeWith(if (app.download(id, quality)) R.string.toast_started else R.string.toast_queued)
+        closeWith(app.download(id, quality))
     }
 
     private fun closeWith(message: Int) {

@@ -1,6 +1,5 @@
 package com.darmix.darmixmp3.ui.screens
 
-import android.text.format.Formatter
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -22,8 +21,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -37,6 +38,8 @@ import com.darmix.darmixmp3.data.DownloadItem
 import com.darmix.darmixmp3.data.DownloadStatus
 import com.darmix.darmixmp3.data.Quality
 import com.darmix.darmixmp3.engine.EngineState
+import com.darmix.darmixmp3.ui.ProgressText
+import kotlinx.coroutines.delay
 
 class HomeActions(
     val onDownload: (String) -> Boolean,
@@ -44,7 +47,7 @@ class HomeActions(
     val onQuality: (Quality) -> Unit,
     val onAskQuality: (Boolean) -> Unit,
     val onCancel: (DownloadItem) -> Unit,
-    val onRetry: (DownloadItem) -> Unit,
+    val onResume: (DownloadItem) -> Unit,
     val onPlay: (DownloadItem) -> Unit,
     val onShare: (DownloadItem) -> Unit,
     val onRemove: (DownloadItem) -> Unit,
@@ -168,14 +171,14 @@ private fun DownloadCard(item: DownloadItem, actions: HomeActions) {
             Text(
                 text = statusText(item),
                 style = MaterialTheme.typography.bodySmall,
-                color = if (item.status == DownloadStatus.FAILED) {
+                color = if (item.status == DownloadStatus.FAILED || item.status == DownloadStatus.INTERRUPTED) {
                     MaterialTheme.colorScheme.error
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 }
             )
             if (item.status.active && item.status != DownloadStatus.QUEUED) {
-                if (item.progress >= 0f) {
+                if (item.status == DownloadStatus.DOWNLOADING && item.progress >= 0f) {
                     LinearProgressIndicator(
                         progress = { item.progress },
                         modifier = Modifier.fillMaxWidth()
@@ -191,29 +194,27 @@ private fun DownloadCard(item: DownloadItem, actions: HomeActions) {
 
 @Composable
 private fun statusText(item: DownloadItem): String {
-    val label = stringResource(item.status.label)
-    val size = if (item.sizeBytes > 0) {
-        Formatter.formatShortFileSize(LocalContext.current, item.sizeBytes)
-    } else {
-        ""
-    }
-    return when (item.status) {
-        DownloadStatus.DONE -> listOf(item.detail, size).filter { it.isNotBlank() }.joinToString(", ")
-        DownloadStatus.FAILED -> item.error.ifBlank { label }
-        DownloadStatus.DOWNLOADING -> {
-            val percent = if (item.progress >= 0f) "${(item.progress * 100).toInt()} %" else ""
-            listOf(label, percent, size).filter { it.isNotBlank() }.joinToString("  ")
+    val context = LocalContext.current
+    val text = ProgressText.status(context, item)
+    if (!item.status.active || item.startedAt == 0L || item.status == DownloadStatus.QUEUED) return text
+    var now by remember(item.id) { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(item.id) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(1000)
         }
-        else -> label
     }
+    return ProgressText.join(text, ProgressText.elapsed(context, now - item.startedAt))
 }
 
 @Composable
 private fun CardActions(item: DownloadItem, actions: HomeActions) {
     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         if (item.status.active) {
-            TextButton(onClick = { actions.onCancel(item) }) {
-                Text(stringResource(R.string.action_cancel))
+            if (item.status != DownloadStatus.PROCESSING) {
+                TextButton(onClick = { actions.onCancel(item) }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
             }
             return@Row
         }
@@ -224,9 +225,10 @@ private fun CardActions(item: DownloadItem, actions: HomeActions) {
             TextButton(onClick = { actions.onShare(item) }) {
                 Text(stringResource(R.string.action_share))
             }
-        } else {
-            TextButton(onClick = { actions.onRetry(item) }) {
-                Text(stringResource(R.string.action_retry))
+        } else if (item.canResume) {
+            val label = if (item.status == DownloadStatus.INTERRUPTED) R.string.action_resume else R.string.action_retry
+            TextButton(onClick = { actions.onResume(item) }) {
+                Text(stringResource(label))
             }
         }
         TextButton(onClick = { actions.onRemove(item) }) {

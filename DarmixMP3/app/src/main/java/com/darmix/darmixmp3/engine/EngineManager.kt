@@ -8,8 +8,11 @@ import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 enum class EngineChannel(val repository: String) {
@@ -25,14 +28,21 @@ class EngineManager(private val context: Context) {
 
     private val preferences = context.getSharedPreferences("engine", Context.MODE_PRIVATE)
     private val lock = Mutex()
+    private val slots = Semaphore(MAX_PARALLEL)
     private val engineRoot = File(File(context.noBackupFilesDir, YoutubeDL.baseName), YoutubeDL.ytdlpDirName)
     private val engineFolder = File(engineRoot, YoutubeDL.ytdlpBin)
+    private val previousFolder = File(engineRoot, "previous")
     private val state = MutableStateFlow(EngineState(installedVersion()))
+
+    @Volatile
+    private var ready = false
 
     val status: StateFlow<EngineState> = state
 
-    suspend fun prepare() = withContext(Dispatchers.IO) {
-        lock.withLock {
+    suspend fun prepare() {
+        if (ready) return
+        exclusive {
+            if (ready) return@exclusive
             start()
             if (installedVersion() == null) {
                 try {
@@ -41,17 +51,72 @@ class EngineManager(private val context: Context) {
                     Log.w(TAG, "Se usará el motor incluido", error)
                 }
             }
+            ready = installedVersion() != null
         }
     }
 
     suspend fun <T> use(block: () -> T): T = withContext(Dispatchers.IO) {
-        lock.withLock { block() }
+        slots.withPermit { block() }
     }
 
-    suspend fun update(channel: EngineChannel): Boolean = withContext(Dispatchers.IO) {
+    suspend fun update(channel: EngineChannel): Boolean {
+        state.update { it.copy(updating = true) }
+        try {
+            return exclusive {
+                start()
+                install(channel)
+            }
+        } finally {
+            state.value = EngineState(installedVersion(), false)
+        }
+    }
+
+    suspend fun usePrevious(): Boolean = exclusive {
+        preferences.getBoolean(ROLLED_BACK, false) || swap(true)
+    }
+
+    suspend fun restoreLatest(): Boolean = exclusive {
+        preferences.getBoolean(ROLLED_BACK, false) && swap(false)
+    }
+
+    private fun swap(rolledBack: Boolean): Boolean {
+        val current = installedVersion()
+        val previous = preferences.getString(PREVIOUS, null)
+        if (current == null || previous == null || !isInstalled(previousFolder)) return false
+        val parking = File(engineRoot, "parking")
+        parking.deleteRecursively()
+        if (!engineFolder.renameTo(parking)) return false
+        if (!previousFolder.renameTo(engineFolder)) {
+            parking.renameTo(engineFolder)
+            return false
+        }
+        parking.renameTo(previousFolder)
+        preferences.edit()
+            .putString(VERSION, previous)
+            .putString(PREVIOUS, current)
+            .putBoolean(ROLLED_BACK, rolledBack)
+            .apply()
+        state.value = EngineState(previous, false)
+        Log.w(TAG, "Motor cambiado de $current a $previous")
+        return true
+    }
+
+    fun keepPrevious() {
+        preferences.edit().putString(BLOCKED, preferences.getString(PREVIOUS, null)).apply()
+    }
+
+    private suspend fun <T> exclusive(block: () -> T): T = withContext(Dispatchers.IO) {
         lock.withLock {
-            start()
-            install(channel)
+            var acquired = 0
+            try {
+                repeat(MAX_PARALLEL) {
+                    slots.acquire()
+                    acquired++
+                }
+                block()
+            } finally {
+                repeat(acquired) { slots.release() }
+            }
         }
     }
 
@@ -76,10 +141,12 @@ class EngineManager(private val context: Context) {
     }
 
     private fun installedVersion(): String? =
-        if (File(engineFolder, "__main__.py").isFile) preferences.getString(VERSION, null) else null
+        if (isInstalled(engineFolder)) preferences.getString(VERSION, null) else null
+
+    private fun isInstalled(folder: File): Boolean = File(folder, "__main__.py").isFile
 
     private fun install(channel: EngineChannel): Boolean {
-        state.value = state.value.copy(updating = true)
+        state.update { it.copy(updating = true) }
         val archive = File(context.cacheDir, "engine.zip")
         val staging = File(engineRoot, "staging")
         try {
@@ -87,7 +154,8 @@ class EngineManager(private val context: Context) {
             val tag = Http.redirectOf("$base/latest").substringAfterLast('/')
             if (!TAG_FORMAT.matches(tag)) throw IOException("Versión no reconocida")
             val current = installedVersion()
-            if (current != null && !isNewer(tag, current)) {
+            val blocked = tag == preferences.getString(BLOCKED, null)
+            if (current != null && (blocked || !isNewer(tag, current))) {
                 markChecked()
                 return false
             }
@@ -102,12 +170,17 @@ class EngineManager(private val context: Context) {
             staging.deleteRecursively()
             staging.mkdirs()
             ZipPayload.extract(archive, staging)
+            val editor = preferences.edit()
+            if (current != null) {
+                previousFolder.deleteRecursively()
+                if (engineFolder.renameTo(previousFolder)) editor.putString(PREVIOUS, current)
+            }
             engineFolder.deleteRecursively()
             if (!staging.renameTo(engineFolder)) {
-                YoutubeDL.init_ytdlp(context, engineRoot)
+                if (!previousFolder.renameTo(engineFolder)) YoutubeDL.init_ytdlp(context, engineRoot)
                 throw IOException("No se pudo instalar el motor")
             }
-            preferences.edit().putString(VERSION, tag).apply()
+            editor.putString(VERSION, tag).putBoolean(ROLLED_BACK, false).apply()
             markChecked()
             return true
         } finally {
@@ -131,11 +204,15 @@ class EngineManager(private val context: Context) {
         preferences.edit().putLong(CHECKED_AT, System.currentTimeMillis()).apply()
     }
 
-    private companion object {
-        const val TAG = "EngineManager"
-        const val VERSION = "version"
-        const val CHECKED_AT = "checked_at"
-        const val CHECK_INTERVAL = 24L * 60 * 60 * 1000
-        val TAG_FORMAT = Regex("""\d{4}(?:\.\d+){2,3}""")
+    companion object {
+        const val MAX_PARALLEL = 2
+        private const val TAG = "EngineManager"
+        private const val VERSION = "version"
+        private const val PREVIOUS = "previous"
+        private const val ROLLED_BACK = "rolled_back"
+        private const val BLOCKED = "blocked"
+        private const val CHECKED_AT = "checked_at"
+        private const val CHECK_INTERVAL = 24L * 60 * 60 * 1000
+        private val TAG_FORMAT = Regex("""\d{4}(?:\.\d+){2,3}""")
     }
 }

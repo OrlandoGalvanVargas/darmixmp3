@@ -49,10 +49,10 @@ class MainActivity : ComponentActivity() {
             onQuality = app.settings::setQuality,
             onAskQuality = app.settings::setAskQuality,
             onCancel = { app.processor.cancel(it.id) },
-            onRetry = { app.download(it.videoId, it.quality) },
+            onResume = { app.resume(it.id) },
             onPlay = ::play,
             onShare = ::share,
-            onRemove = { app.repository.remove(it.id) },
+            onRemove = { app.processor.discard(it.id) },
             onUpdateEngine = ::updateEngine,
             onAllowBackground = ::allowBackground
         )
@@ -105,7 +105,7 @@ class MainActivity : ComponentActivity() {
             DownloadPermissions.openSettings(this)
             return
         }
-        if (!app.download(id, app.settings.quality.value)) toast(R.string.toast_queued)
+        toast(app.download(id, app.settings.quality.value))
     }
 
     private fun clipboardText(): String {

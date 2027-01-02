@@ -1,9 +1,11 @@
 package com.darmix.darmixmp3
 
 import android.app.Application
+import android.net.Uri
 import android.util.Log
 import com.darmix.darmixmp3.data.AppSettings
 import com.darmix.darmixmp3.data.DownloadRepository
+import com.darmix.darmixmp3.data.EnqueueResult
 import com.darmix.darmixmp3.data.Quality
 import com.darmix.darmixmp3.engine.EngineManager
 import com.darmix.darmixmp3.service.DownloadProcessor
@@ -38,6 +40,7 @@ class DarmixMp3App : Application() {
         engine = EngineManager(this)
         store = MusicStore(this)
         processor = DownloadProcessor(this, repository, engine, store)
+        scope.launch(Dispatchers.IO) { processor.cleanUp() }
         scope.launch {
             try {
                 engine.prepare()
@@ -47,10 +50,20 @@ class DarmixMp3App : Application() {
         }
     }
 
-    fun download(videoId: String, quality: Quality): Boolean {
-        val added = repository.enqueue(videoId, quality)
-        if (added) DownloadService.start(this)
-        return added
+    fun download(videoId: String, quality: Quality): Int {
+        val result = repository.enqueue(videoId, quality) { store.exists(Uri.parse(it.uri)) }
+        return when (result) {
+            EnqueueResult.ADDED -> {
+                DownloadService.start(this)
+                R.string.toast_started
+            }
+            EnqueueResult.ACTIVE -> R.string.toast_queued
+            EnqueueResult.SAVED -> R.string.toast_saved
+        }
+    }
+
+    fun resume(id: String) {
+        if (repository.resume(id)) DownloadService.start(this)
     }
 
     fun refreshEngine() {

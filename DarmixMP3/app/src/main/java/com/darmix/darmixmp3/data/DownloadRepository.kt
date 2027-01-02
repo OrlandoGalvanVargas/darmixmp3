@@ -17,6 +17,8 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 
+enum class EnqueueResult { ADDED, ACTIVE, SAVED }
+
 class DownloadRepository(private val context: Context, private val scope: CoroutineScope) {
 
     private val file = AtomicFile(File(context.noBackupFilesDir, "downloads.json"))
@@ -26,11 +28,15 @@ class DownloadRepository(private val context: Context, private val scope: Corout
     val items: StateFlow<List<DownloadItem>> = state
 
     @Synchronized
-    fun enqueue(videoId: String, quality: Quality): Boolean {
-        val repeated = state.value.any {
-            it.videoId == videoId && it.quality == quality && it.status.active
+    fun enqueue(videoId: String, quality: Quality, isSaved: (DownloadItem) -> Boolean): EnqueueResult {
+        val previous = state.value.filter { it.videoId == videoId && it.quality == quality }
+        if (previous.any { it.status.active }) return EnqueueResult.ACTIVE
+        if (previous.any { it.status == DownloadStatus.DONE && isSaved(it) }) return EnqueueResult.SAVED
+        previous.firstOrNull { it.canResume }?.let {
+            resume(it.id)
+            return EnqueueResult.ADDED
         }
-        if (repeated) return false
+        previous.filter { it.status == DownloadStatus.FAILED }.forEach { remove(it.id) }
         val item = DownloadItem(
             id = UUID.randomUUID().toString(),
             videoId = videoId,
@@ -38,17 +44,20 @@ class DownloadRepository(private val context: Context, private val scope: Corout
             createdAt = System.currentTimeMillis()
         )
         state.update { current ->
-            val kept = current.filterNot { it.videoId == videoId && !it.status.active && it.status != DownloadStatus.DONE }
-            (listOf(item) + kept).take(MAX_ITEMS)
+            (listOf(item) + current).take(MAX_ITEMS)
         }
         save()
-        return true
+        return EnqueueResult.ADDED
     }
 
     fun find(id: String): DownloadItem? = state.value.firstOrNull { it.id == id }
 
-    fun nextQueued(): DownloadItem? =
-        state.value.lastOrNull { it.status == DownloadStatus.QUEUED }
+    @Synchronized
+    fun claimNext(): DownloadItem? {
+        val item = state.value.lastOrNull { it.status == DownloadStatus.QUEUED } ?: return null
+        update(item.id) { it.copy(status = DownloadStatus.PREPARING) }
+        return item
+    }
 
     fun update(id: String, transform: (DownloadItem) -> DownloadItem) {
         val before = find(id)?.status
@@ -56,8 +65,15 @@ class DownloadRepository(private val context: Context, private val scope: Corout
         if (find(id)?.status != before) save()
     }
 
+    fun resume(id: String): Boolean {
+        val item = find(id) ?: return false
+        if (!item.canResume) return false
+        update(id) { it.copy(status = DownloadStatus.QUEUED, error = "", retryable = false) }
+        return true
+    }
+
     fun remove(id: String) {
-        state.update { list -> list.filterNot { it.id == id && !it.status.active } }
+        state.update { list -> list.filterNot { it.id == id } }
         save()
     }
 
@@ -98,6 +114,10 @@ class DownloadRepository(private val context: Context, private val scope: Corout
         .put("uri", item.uri)
         .put("mimeType", item.mimeType)
         .put("error", item.error)
+        .put("retryable", item.retryable)
+        .put("progress", item.progress.toDouble())
+        .put("downloadedBytes", item.downloadedBytes)
+        .put("elapsedMs", item.elapsedMs)
 
     private fun decode(json: JSONObject): DownloadItem? {
         val stored = DownloadStatus.entries.firstOrNull { it.name == json.optString("status") } ?: return null
@@ -107,14 +127,18 @@ class DownloadRepository(private val context: Context, private val scope: Corout
             videoId = json.getString("videoId"),
             quality = Quality.from(json.optString("quality")),
             createdAt = json.optLong("createdAt"),
-            status = if (interrupted) DownloadStatus.FAILED else stored,
+            status = if (interrupted) DownloadStatus.INTERRUPTED else stored,
             title = json.optString("title"),
             artist = json.optString("artist"),
             sizeBytes = json.optLong("sizeBytes"),
             detail = json.optString("detail"),
             uri = json.optString("uri"),
             mimeType = json.optString("mimeType"),
-            error = if (interrupted) context.getString(R.string.status_interrupted) else json.optString("error")
+            error = if (interrupted) context.getString(R.string.status_interrupted) else json.optString("error"),
+            retryable = json.optBoolean("retryable"),
+            progress = json.optDouble("progress", -1.0).toFloat(),
+            downloadedBytes = json.optLong("downloadedBytes"),
+            elapsedMs = json.optLong("elapsedMs")
         )
     }
 
