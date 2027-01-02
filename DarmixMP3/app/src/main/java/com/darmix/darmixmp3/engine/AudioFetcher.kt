@@ -1,6 +1,7 @@
 package com.darmix.darmixmp3.engine
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import com.darmix.darmixmp3.data.DownloadItem
 import com.yausername.youtubedl_android.YoutubeDL
@@ -36,6 +37,7 @@ class AudioFetcher(private val context: Context, private val engine: EngineManag
     suspend fun fetch(item: DownloadItem, folder: File, listener: Listener): FetchedAudio {
         var updates = 0
         var networkRetries = 0
+        var engineRetries = 0
         while (true) {
             if (listener.isCancelled()) throw CancellationException()
             try {
@@ -48,6 +50,11 @@ class AudioFetcher(private val context: Context, private val engine: EngineManag
                     continue
                 }
                 if (!error.reason.retryWithUpdate) throw error
+                if (engineRetries == 0) {
+                    engineRetries++
+                    delay(ENGINE_RETRY_DELAY)
+                    continue
+                }
                 var updated = false
                 while (!updated && updates < EngineChannel.entries.size) {
                     updated = tryUpdate(EngineChannel.entries[updates++])
@@ -97,6 +104,7 @@ class AudioFetcher(private val context: Context, private val engine: EngineManag
             .addOption("--output", File(folder, "%(id)s.%(ext)s").absolutePath)
         if (forceIpv4) request.addOption("--force-ipv4")
 
+        val startedAt = SystemClock.elapsedRealtime()
         var info: SourceInfo? = null
         var path: String? = null
         var live = false
@@ -106,6 +114,7 @@ class AudioFetcher(private val context: Context, private val engine: EngineManag
                     line.startsWith(PROGRESS) -> readProgress(line, listener)
                     line.startsWith(META) -> readInfo(line.removePrefix(META))?.let {
                         info = it
+                        Log.i(TAG, "Formato ${it.codec} ${it.bitrate} kbps listo en ${SystemClock.elapsedRealtime() - startedAt} ms")
                         listener.onInfo(it)
                     }
                     line.startsWith(LIVE) -> live = line.trim().endsWith(" is_live")
@@ -126,6 +135,7 @@ class AudioFetcher(private val context: Context, private val engine: EngineManag
         if (details == null || file == null) {
             throw DownloadException(DownloadError.classify(response.err + "\n" + response.out))
         }
+        Log.i(TAG, "Descarga de ${file.length()} bytes terminada en ${SystemClock.elapsedRealtime() - startedAt} ms")
         return FetchedAudio(file, details)
     }
 
@@ -158,6 +168,7 @@ class AudioFetcher(private val context: Context, private val engine: EngineManag
 
     private companion object {
         const val TAG = "AudioFetcher"
+        const val ENGINE_RETRY_DELAY = 5_000L
         const val META = "DMXMETA"
         const val DONE = "DMXFILE"
         const val LIVE = "DMXLIVE"
